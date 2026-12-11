@@ -16,7 +16,6 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 
-import org.apache.commons.lang3.function.BooleanConsumer;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.R;
@@ -36,6 +35,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import app.nekogram.translator.exception.Http429Exception;
@@ -61,10 +61,9 @@ public class Translator {
     private static final ListeningExecutorService executorService = MoreExecutors.listeningDecorator(Executors.newCachedThreadPool());
     private static final LruCache<CacheKey, TranslationResult> cache = new LruCache<>(200);
 
-    private record CacheKey(String text, int entitiesHash, String target, String provider,
-                            boolean keepFormatting) {
-        public static CacheKey of(TLRPC.TL_textWithEntities query, String tl, String provider, boolean keepFormatting) {
-            return new CacheKey(query.text, query.entities != null ? query.entities.hashCode() : 0, tl, provider, keepFormatting);
+    private record CacheKey(String text, int entitiesHash, String target, String provider) {
+        public static CacheKey of(TLRPC.TL_textWithEntities query, String tl, String provider) {
+            return new CacheKey(query.text, query.entities != null ? query.entities.hashCode() : 0, tl, provider);
         }
     }
 
@@ -242,7 +241,7 @@ public class Translator {
         });
     }
 
-    public static void showTranslationProviderSelector(BaseFragment fragment, View view, BooleanConsumer callback) {
+    public static void showTranslationProviderSelector(BaseFragment fragment, View view, Consumer<Boolean> callback) {
         if (NekoConfig.transType == NekoConfig.TRANS_TYPE_EXTERNAL) {
             var app = TranslatorApps.getTranslatorApp();
             var apps = TranslatorApps.getTranslatorApps();
@@ -473,7 +472,7 @@ public class Translator {
 
         @Override
         public TranslationResult call() throws Exception {
-            var key = CacheKey.of(query, tl, NekoConfig.translationProvider, NekoConfig.keepFormatting);
+            var key = CacheKey.of(query, tl, NekoConfig.translationProvider);
             var cached = cache.get(key);
             if (cached != null) {
                 return cached;

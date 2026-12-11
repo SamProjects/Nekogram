@@ -10,7 +10,6 @@ import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextPaint;
 import android.text.style.ClickableSpan;
-import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -36,7 +35,9 @@ import org.telegram.messenger.browser.Browser;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.ActionBar.ThemeBind;
 import org.telegram.ui.Components.BulletinFactory;
+import org.telegram.ui.Components.ForegroundColorSpanThemable;
 import org.telegram.ui.Components.ItemOptions;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.LinkSpanDrawable;
@@ -46,6 +47,7 @@ import org.telegram.ui.Components.UniversalAdapter;
 import org.telegram.ui.Components.UniversalRecyclerView;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 
 import tw.nekomimi.nekogram.helpers.EntitiesHelper;
@@ -171,7 +173,7 @@ public class JsonActivity extends BaseNekoSettingsActivity {
     public View createView(Context context) {
         var fragmentView = super.createView(context);
 
-        var menu = actionBar.createMenu();
+        var menu = simpleActionBar.createMenu();
         var copyItem = menu.addItem(1, R.drawable.msg_copy);
         copyItem.setContentDescription(LocaleController.getString(R.string.ExportAsJson));
         copyItem.setOnClickListener(v -> {
@@ -299,7 +301,7 @@ public class JsonActivity extends BaseNekoSettingsActivity {
         }
     }
 
-    private static class JsonNodeView extends LinearLayout {
+    private static class JsonNodeView extends LinearLayout implements Theme.Colorable {
 
         private static final String DOCUMENTATION_URL_PREFIX = "https://core.telegram.org/constructor/";
         private static final Paint guidePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -338,7 +340,7 @@ public class JsonActivity extends BaseNekoSettingsActivity {
             keyTextView = new TextView(context);
             keyTextView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
             keyTextView.setTypeface(Typeface.MONOSPACE);
-            keyTextView.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
+            ThemeBind.textColor(keyTextView, Theme.key_windowBackgroundWhiteBlackText, resourcesProvider);
             keyTextView.setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE);
             addView(keyTextView, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP | Gravity.LEFT));
 
@@ -355,7 +357,7 @@ public class JsonActivity extends BaseNekoSettingsActivity {
             };
             valueTextView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
             valueTextView.setTypeface(Typeface.MONOSPACE);
-            valueTextView.setTextColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
+            ThemeBind.textColor(valueTextView, Theme.key_windowBackgroundWhiteBlackText, resourcesProvider);
             valueTextView.setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE);
             valueTextView.setOnLinkPressListener(span -> {
                 valueTextView.setLoading(span);
@@ -448,7 +450,7 @@ public class JsonActivity extends BaseNekoSettingsActivity {
             }
             var colorKey = node.getColorKey();
             if (colorKey > 0) {
-                valueText.setSpan(new ForegroundColorSpan(getThemedColor(colorKey)), 0, valueText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                valueText.setSpan(new ForegroundColorSpanThemable(colorKey), 0, valueText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
             var showTrailingComma = node.trailingComma &&
                     (node.type != Node.Type.OBJECT_START && node.type != Node.Type.ARRAY_START || !node.expanded);
@@ -458,7 +460,7 @@ public class JsonActivity extends BaseNekoSettingsActivity {
             if (!node.expanded) {
                 var comment = " // " + LocaleController.formatPluralStringComma("items", node.childCount);
                 valueText.append(comment);
-                valueText.setSpan(new ForegroundColorSpan(getThemedColor(Theme.key_code_comment)), valueText.length() - comment.length(), valueText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                valueText.setSpan(new ForegroundColorSpanThemable(Theme.key_code_comment), valueText.length() - comment.length(), valueText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
             valueTextView.setText(valueText);
         }
@@ -479,5 +481,14 @@ public class JsonActivity extends BaseNekoSettingsActivity {
             return Theme.getColor(key, resourcesProvider);
         }
 
+        @Override
+        public void updateColors() {
+            guidePaint.setColor(getThemedColor(Theme.key_windowBackgroundWhiteHintText));
+        }
+
+        @Override
+        public void addColorKeys(HashSet<Integer> colors) {
+            colors.add(Theme.key_windowBackgroundWhiteHintText);
+        }
     }
 }

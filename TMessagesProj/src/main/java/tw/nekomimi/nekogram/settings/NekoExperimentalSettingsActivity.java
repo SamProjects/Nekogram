@@ -1,7 +1,6 @@
 package tw.nekomimi.nekogram.settings;
 
 import android.os.CountDownTimer;
-import android.util.TypedValue;
 import android.view.View;
 import android.widget.TextView;
 
@@ -32,7 +31,6 @@ public class NekoExperimentalSettingsActivity extends BaseNekoSettingsActivity {
 
     private final int downloadSpeedBoostRow = rowId++;
     private final int localCustomEmojiRow = rowId++;
-    private final int keepFormattingRow = rowId++;
     private final int autoInlineBotRow = rowId++;
     private final int forceFontWeightFallbackRow = rowId++;
     private final int mapDriftingFixRow = rowId++;
@@ -49,7 +47,7 @@ public class NekoExperimentalSettingsActivity extends BaseNekoSettingsActivity {
     @Override
     protected void fillItems(ArrayList<UItem> items, UniversalAdapter adapter) {
         items.add(UItem.asHeader(LocaleController.getString(R.string.Experiment)));
-        if (!MessagesController.getInstance(currentAccount).getfileExperimentalParams) {
+        if (!MessagesController.getInstance(currentAccount).config.getfileExperimentalParams.get()) {
             items.add(TextSettingsCellFactory.of(downloadSpeedBoostRow, LocaleController.getString(R.string.DownloadSpeedBoost), switch (NekoConfig.downloadSpeedBoost) {
                 case NekoConfig.BOOST_NONE ->
                         LocaleController.getString(R.string.DownloadSpeedBoostNone);
@@ -59,7 +57,6 @@ public class NekoExperimentalSettingsActivity extends BaseNekoSettingsActivity {
             }).slug("downloadSpeedBoost"));
         }
         items.add(UItem.asCheck(localCustomEmojiRow, LocaleController.getString(R.string.LocalCustomEmoji)).slug("localCustomEmoji").setChecked(NekoConfig.localCustomEmoji));
-        items.add(UItem.asCheck(keepFormattingRow, LocaleController.getString(R.string.TranslationKeepFormatting)).slug("keepFormatting").setChecked(NekoConfig.keepFormatting));
         items.add(UItem.asCheck(autoInlineBotRow, LocaleController.getString(R.string.AutoInlineBot), LocaleController.getString(R.string.AutoInlineBotDesc)).slug("autoInlineBot").setChecked(NekoConfig.autoInlineBot));
         items.add(UItem.asCheck(forceFontWeightFallbackRow, LocaleController.getString(R.string.ForceFontWeightFallback)).slug("forceFontWeightFallback").setChecked(NekoConfig.forceFontWeightFallback));
         items.add(UItem.asCheck(mapDriftingFixRow, LocaleController.getString(R.string.MapDriftingFix)).slug("mapDriftingFix").setChecked(NekoConfig.mapDriftingFix));
@@ -84,20 +81,6 @@ public class NekoExperimentalSettingsActivity extends BaseNekoSettingsActivity {
     @Override
     protected void onItemClick(UItem item, View view, int position, float x, float y) {
         int id = item.id;
-        if (false) {
-            var builder = new AlertDialog.Builder(getParentActivity(), resourcesProvider);
-            var message = new TextView(getParentActivity());
-            message.setText(getSpannedString(R.string.SoonRemovedOption, "https://t.me/" + LocaleController.getString(R.string.OfficialChannelUsername)));
-            message.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
-            message.setLinkTextColor(getThemedColor(Theme.key_dialogTextLink));
-            message.setHighlightColor(getThemedColor(Theme.key_dialogLinkSelection));
-            message.setPadding(AndroidUtilities.dp(23), 0, AndroidUtilities.dp(23), 0);
-            message.setMovementMethod(new AndroidUtilities.LinkMovementMethodMy());
-            message.setTextColor(getThemedColor(Theme.key_dialogTextBlack));
-            builder.setView(message);
-            builder.setPositiveButton(LocaleController.getString(R.string.OK), null);
-            showDialog(builder.create());
-        }
         if (id == deleteAccountRow) {
             AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity(), resourcesProvider);
             builder.setMessage(LocaleController.getString(R.string.TosDeclineDeleteAccount));
@@ -241,11 +224,6 @@ public class NekoExperimentalSettingsActivity extends BaseNekoSettingsActivity {
                 ((TextCheckCell) view).setChecked(NekoConfig.forceFontWeightFallback);
             }
             showRestartBulletin();
-        } else if (id == keepFormattingRow) {
-            NekoConfig.toggleKeepFormatting();
-            if (view instanceof TextCheckCell) {
-                ((TextCheckCell) view).setChecked(NekoConfig.keepFormatting);
-            }
         } else if (id == localCustomEmojiRow) {
             NekoConfig.toggleLocalCustomEmoji();
             if (view instanceof TextCheckCell) {
