@@ -100,8 +100,8 @@ import org.telegram.ui.Components.blur3.capture.IBlur3Capture;
 import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable;
 import org.telegram.ui.Components.blur3.drawable.color.impl.BlurredBackgroundProviderImpl;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
@@ -147,16 +147,23 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
     private boolean endReached;
     private int totalCount;
     private int requestIndex;
-    private static final int GLOBAL_MEDIA_PAGE_SIZE = 10;
+    private static final int GLOBAL_MEDIA_PAGE_SIZE = 50;
+    private static final int GLOBAL_MEDIA_PREVIEW_LIMIT = 100;
     private static final int GLOBAL_MEDIA_REFRESH_BATCH_SIZE = 100;
     private static final long GLOBAL_MEDIA_LIVE_MERGE_INTERVAL_MS = 1500;
     private static final int GLOBAL_MEDIA_WINDOW_SIZE = 1000;
     private static final int GLOBAL_MEDIA_WINDOW_ADVANCE = 400;
     private static final long GLOBAL_MEDIA_REQUEST_INTERVAL_MS = 200;
+    private static final int GLOBAL_MEDIA_MAX_CONCURRENT_REQUESTS = 5;
+    private static final long GLOBAL_MEDIA_DISPATCH_INTERVAL_MS = 60;
     private static final long GLOBAL_MEDIA_HEAD_STALENESS_MS = 5 * 60 * 1000L;
+    private static final int GLOBAL_MEDIA_WATERMARK_MAX_PAGES = 10;
+    private static final int GLOBAL_MEDIA_WATERMARK_SAFETY_MARGIN_SEC = 600;
     private static final int GLOBAL_MEDIA_EMPTY_PAGE_AUTO_LOAD_LIMIT = 5;
     private ArrayList<GlobalMediaDialogSearch> globalMediaDialogSearches;
     private ArrayList<GlobalMediaDialogSearch> globalMediaDialogBatch;
+    private ArrayList<GlobalMediaDialogSearch> globalMediaPrioritizedBatch;
+    private final ArrayDeque<GlobalMediaDialogSearch> globalMediaRetryQueue = new ArrayDeque<>();
     private final ArrayList<GlobalMediaDialogSearch> globalMediaUnavailableDialogs = new ArrayList<>();
     private String globalMediaLastErrorCode;
     private boolean globalMediaUnavailableNoticeShown;
@@ -171,6 +178,11 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
     private int globalMediaBatchCursor;
     private int globalMediaBatchCompleted;
     private int globalMediaRequestsInFlight;
+    private int globalMediaHistoryPagesInFlight;
+    private int globalMediaBatchToken;
+    private int globalMediaConcurrencyLimit = GLOBAL_MEDIA_MAX_CONCURRENT_REQUESTS;
+    private long globalMediaDispatchIntervalMs = GLOBAL_MEDIA_DISPATCH_INTERVAL_MS;
+    private long globalMediaRateLimitUntil;
     private long globalMediaLastRequestTime;
     private Runnable globalMediaResultsUpdateRunnable;
     private boolean globalMediaWindowResumeScheduled;
@@ -187,6 +199,11 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
     private boolean globalMediaCacheBootstrapFinished;
     private boolean globalMediaDiscoveryPending;
     private boolean globalMediaPreviewRequested;
+    private boolean globalMediaVideoPreviewRequested;
+    private boolean globalMediaWatermarkProbeRunning;
+    private boolean globalMediaWatermarkProbed;
+    private final HashMap<Long, Integer> globalMediaServerDialogTopMessages = new HashMap<>();
+    private final HashMap<Long, Integer> globalMediaServerDialogPts = new HashMap<>();
     private final HashSet<Long> globalMediaPreviewDialogIds = new HashSet<>();
     private final ArrayList<TLRPC.Message> globalMediaPendingLiveMessages = new ArrayList<>();
     private final HashSet<MessageHashId> globalMediaPendingLiveIds = new HashSet<>();
@@ -750,6 +767,8 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
     }
 
     private void applyMediaFilter(boolean hidePhotos, boolean hideShort, boolean hideManaged, int thresholdSeconds) {
+        boolean managedChanged = hideManagedChats != hideManaged;
+        boolean photosEnabledNow = !hidePhotoOnlyMedia && hidePhotos;
         hidePhotoOnlyMedia = hidePhotos;
         hideShortVideos = hideShort;
         hideManagedChats = hideManaged;
@@ -767,7 +786,24 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
             adapter.notifyDataSetChanged();
         }
         layoutManager.scrollToPositionWithOffset(0, 0);
-        loadMoreForActiveFilterIfNeeded();
+        if (globalMediaSearchGeneration != -1) {
+            if (managedChanged) {
+                if (!globalMediaPageRequestInFlight && globalMediaPendingPage == null) {
+                    requestGlobalMediaDatabasePage(globalMediaSearchGeneration, false, true);
+                } else {
+                    globalMediaCacheDirty = true;
+                }
+            } else if (messages.size() < columnsCount * 12) {
+                if (photosEnabledNow && !globalMediaVideoPreviewRequested) {
+                    requestGlobalMediaPreview(globalMediaSearchGeneration, true);
+                }
+                if (globalMediaOlderHasMore) {
+                    resumeGlobalMediaWindow();
+                }
+            }
+        } else {
+            loadMoreForActiveFilterIfNeeded();
+        }
     }
 
     private boolean isCustomMediaFilterActive() {
@@ -921,11 +957,14 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         if (messageObject == null) {
             return false;
         }
-        long dialogId = messageObject.getDialogId();
+        return isManagedDialogId(messageObject.getDialogId(), messageObject.currentAccount);
+    }
+
+    private boolean isManagedDialogId(long dialogId, int account) {
         if (dialogId >= 0) {
             return false;
         }
-        TLRPC.Chat chat = MessagesController.getInstance(messageObject.currentAccount).getChat(-dialogId);
+        TLRPC.Chat chat = MessagesController.getInstance(account).getChat(-dialogId);
         return ChatObject.hasAdminRights(chat);
     }
 
@@ -956,6 +995,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         int catchupOffsetId;
         int catchupBoundaryId;
         int pendingHeadBoundaryId;
+        int pendingWatermarkTopMessage;
+        int pendingWatermarkPts;
+        int pendingWatermarkServerTime;
         long lastHeadSyncAt;
         boolean historyEndReached;
         boolean catchingUp;
@@ -1021,7 +1063,7 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
     private boolean isGlobalMediaRoundRunning() {
         return globalMediaPendingPage != null || globalMediaPageRequestInFlight || globalMediaProgressLoading || globalMediaCoverageWaiting
                 || globalMediaRequestsInFlight != 0 || globalMediaDialogBatch != null
-                || globalMediaDispatchRunnable != null;
+                || globalMediaDispatchRunnable != null || globalMediaWatermarkProbeRunning;
     }
 
     private ArrayList<Long> getGlobalMediaDialogIds() {
@@ -1032,6 +1074,20 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
             }
         }
         return new ArrayList<>(ids);
+    }
+
+    private ArrayList<Long> getGlobalMediaReadableDialogIds() {
+        ArrayList<Long> ids = getGlobalMediaDialogIds();
+        if (!hideManagedChats || ids.isEmpty()) {
+            return ids;
+        }
+        ArrayList<Long> filtered = new ArrayList<>(ids.size());
+        for (Long dialogId : ids) {
+            if (dialogId != null && !isManagedDialogId(dialogId, globalMediaSearchAccount)) {
+                filtered.add(dialogId);
+            }
+        }
+        return filtered;
     }
 
     private MessagesStorage.GlobalMediaSearchProgress copyGlobalMediaProgress(MessagesStorage.GlobalMediaSearchProgress source) {
@@ -1048,6 +1104,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
             copy.catchupBoundaryId = source.catchupBoundaryId;
             copy.pendingHeadBoundaryId = source.pendingHeadBoundaryId;
             copy.pendingGroupId = source.pendingGroupId;
+            copy.headTopMessageId = source.headTopMessageId;
+            copy.headPts = source.headPts;
+            copy.headSyncedServerTime = source.headSyncedServerTime;
         }
         return copy;
     }
@@ -1122,7 +1181,7 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         if (!dialogsReady) {
             continueGlobalMediaSearch(generation);
         }
-        if (!globalMediaSnapshotActive && !dialogsReady) {
+        if (!globalMediaSnapshotActive) {
             startGlobalMediaDialogBatch(generation);
         }
     }
@@ -1202,7 +1261,7 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         // been covered. Coverage still governs deeper network history scanning.
         int minDate = currentSearchMinDate > 0 ? (int) (currentSearchMinDate / 1000) : 0;
         MessagesStorage.getInstance(globalMediaSearchAccount).loadGlobalMediaPage(
-                getGlobalMediaDialogIds(), MediaDataController.MEDIA_PHOTOVIDEO,
+                getGlobalMediaReadableDialogIds(), MediaDataController.MEDIA_PHOTOVIDEO,
                 minDate,
                 currentSearchMaxDate > 0 ? (int) (currentSearchMaxDate / 1000) : 0,
                 GLOBAL_MEDIA_REFRESH_BATCH_SIZE, cursorDate, cursorDialogId, cursorMessageId, newer, null,
@@ -1384,7 +1443,7 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         } else if (!globalMediaPageNewer) {
             globalMediaEmptyPageAutoLoads++;
         }
-        if (messages.isEmpty() && !globalMediaPreviewRequested) {
+        if ((messages.isEmpty() || messages.size() < columnsCount * 12) && !globalMediaPreviewRequested) {
             requestGlobalMediaPreview(generation);
         }
         if (messages.isEmpty() && endReached && !globalMediaUnavailableDialogs.isEmpty()) {
@@ -1401,7 +1460,7 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                         && !globalMediaPageRequestInFlight && globalMediaPendingPage == null) {
                     resumeGlobalMediaWindow();
                 }
-            }, GLOBAL_MEDIA_REQUEST_INTERVAL_MS);
+            }, 0);
         } else if (messages.isEmpty() && !endReached && globalMediaEmptyPageAutoLoads >= GLOBAL_MEDIA_EMPTY_PAGE_AUTO_LOAD_LIMIT) {
             globalMediaFailurePaused = true;
             showGlobalMediaRetry(false);
@@ -1415,6 +1474,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         }
         updateGlobalMediaSyncLabel();
         flushGlobalMediaCacheDirty(generation);
+        if (!globalMediaPendingLiveMessages.isEmpty() && globalMediaLiveMergeRunnable == null) {
+            scheduleGlobalMediaLiveMerge(generation);
+        }
         maybePrefetchGlobalMedia();
     }
 
@@ -1606,7 +1668,15 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         boolean historyRequestedDuringRefresh = globalMediaHeadRefreshRunning && globalMediaCoverageWaiting;
         globalMediaCoverageWaiting = false;
         globalMediaRequestsInFlight = 0;
+        globalMediaHistoryPagesInFlight = 0;
+        globalMediaRetryQueue.clear();
+        globalMediaPrioritizedBatch = null;
         if (!success) {
+            globalMediaBatchToken++;
+            if (globalMediaDispatchRunnable != null) {
+                AndroidUtilities.cancelRunOnUIThread(globalMediaDispatchRunnable);
+                globalMediaDispatchRunnable = null;
+            }
             if (globalMediaHeadRefreshRunning && globalMediaSnapshotActive) {
                 globalMediaHeadRefreshRunning = false;
                 globalMediaHeadRefreshPending = false;
@@ -1681,7 +1751,48 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
 
     private void startGlobalMediaHeadRefresh(int generation) {
         if (!globalMediaSnapshotActive || !globalMediaHeadRefreshPending || globalMediaHeadRefreshRunning
+                || globalMediaWatermarkProbeRunning
                 || generation != requestIndex || generation != globalMediaSearchGeneration) {
+            return;
+        }
+        ArrayList<GlobalMediaDialogSearch> watermarkCandidates = new ArrayList<>();
+        boolean hasAnyWork = false;
+        for (GlobalMediaDialogSearch dialogSearch : globalMediaDialogSearches) {
+            MessagesStorage.GlobalMediaSearchProgress progress = dialogSearch.progress;
+            if (dialogSearch.refreshHead && progress.initialized && !progress.catchingUp) {
+                hasAnyWork = true;
+                if (progress.headTopMessageId > 0) {
+                    watermarkCandidates.add(dialogSearch);
+                }
+            } else if (!progress.initialized || progress.catchingUp) {
+                hasAnyWork = true;
+            }
+        }
+        globalMediaHeadRefreshPending = false;
+        if (!hasAnyWork) {
+            return;
+        }
+        if (!globalMediaPreviewRequested) {
+            long newestMs = rawMessages.isEmpty() ? 0L : rawMessages.get(0).messageOwner.date * 1000L;
+            if (rawMessages.isEmpty() || System.currentTimeMillis() - newestMs >= GLOBAL_MEDIA_HEAD_STALENESS_MS) {
+                requestGlobalMediaPreview(generation);
+            }
+        }
+        globalMediaHeadRefreshRunning = true;
+        globalMediaCoverageWaiting = false;
+        if (watermarkCandidates.size() >= 4 && !globalMediaWatermarkProbed) {
+            globalMediaWatermarkProbed = true;
+            globalMediaWatermarkProbeRunning = true;
+            isLoading = true;
+            updateGlobalMediaSyncLabel();
+            probeGlobalMediaDialogWatermarks(generation, watermarkCandidates);
+            return;
+        }
+        launchGlobalMediaHeadRefreshBatch(generation);
+    }
+
+    private void launchGlobalMediaHeadRefreshBatch(int generation) {
+        if (generation != requestIndex || generation != globalMediaSearchGeneration || globalMediaDialogSearches == null) {
             return;
         }
         boolean hasHeadWork = false;
@@ -1699,13 +1810,175 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
             }
             dialogSearch.refreshHead = false;
         }
-        globalMediaHeadRefreshPending = false;
         if (!hasHeadWork) {
+            onGlobalMediaSyncRoundFinished(generation, true);
             return;
         }
-        globalMediaHeadRefreshRunning = true;
-        globalMediaCoverageWaiting = false;
         startGlobalMediaDialogBatch(generation);
+    }
+
+    private void probeGlobalMediaDialogWatermarks(int generation, ArrayList<GlobalMediaDialogSearch> candidates) {
+        int minSyncServerTime = Integer.MAX_VALUE;
+        for (GlobalMediaDialogSearch dialogSearch : candidates) {
+            if (dialogSearch.progress.headSyncedServerTime <= 0) {
+                minSyncServerTime = 0;
+                break;
+            }
+            minSyncServerTime = Math.min(minSyncServerTime, dialogSearch.progress.headSyncedServerTime);
+        }
+        final int cutoffServerTime = minSyncServerTime == Integer.MAX_VALUE ? 0 : minSyncServerTime;
+        final int probeServerTime = ConnectionsManager.getInstance(globalMediaSearchAccount).getCurrentTime();
+        final HashSet<Long> remainingCandidates = new HashSet<>(candidates.size());
+        for (GlobalMediaDialogSearch dialogSearch : candidates) {
+            remainingCandidates.add(dialogSearch.dialogId);
+        }
+        probeGlobalMediaDialogWatermarksPage(generation, candidates, remainingCandidates,
+                cutoffServerTime, probeServerTime, 0, 0, new TLRPC.TL_inputPeerEmpty(), 0L, 0);
+    }
+
+    private void probeGlobalMediaDialogWatermarksPage(int generation,
+                                                      ArrayList<GlobalMediaDialogSearch> candidates,
+                                                      HashSet<Long> remainingCandidates,
+                                                      int cutoffServerTime, int probeServerTime,
+                                                      int offsetDate, int offsetId, TLRPC.InputPeer offsetPeer,
+                                                      long prevOffsetDialogId, int pageCount) {
+        if (generation != requestIndex || generation != globalMediaSearchGeneration) {
+            return;
+        }
+        TLRPC.TL_messages_getDialogs request = new TLRPC.TL_messages_getDialogs();
+        request.limit = 100;
+        request.exclude_pinned = false;
+        request.flags |= 2;
+        request.folder_id = globalMediaSearchFolder;
+        request.offset_date = offsetDate;
+        request.offset_id = offsetId;
+        request.offset_peer = offsetPeer != null ? offsetPeer : new TLRPC.TL_inputPeerEmpty();
+        final int[] requestIdHolder = new int[]{-1};
+        int requestId = ConnectionsManager.getInstance(globalMediaSearchAccount).sendRequest(request, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            if (requestIdHolder[0] >= 0) {
+                globalMediaRequestIds.remove((Integer) requestIdHolder[0]);
+            }
+            if (generation != requestIndex || generation != globalMediaSearchGeneration) {
+                return;
+            }
+            if (error != null || !(response instanceof TLRPC.messages_Dialogs)) {
+                globalMediaWatermarkProbeRunning = false;
+                launchGlobalMediaHeadRefreshBatch(generation);
+                return;
+            }
+            TLRPC.messages_Dialogs result = (TLRPC.messages_Dialogs) response;
+            MessagesController controller = MessagesController.getInstance(globalMediaSearchAccount);
+            controller.putUsers(result.users, false);
+            controller.putChats(result.chats, false);
+            HashMap<Long, Integer> messageDates = new HashMap<>();
+            for (TLRPC.Message message : result.messages) {
+                if (message == null || message.peer_id == null) continue;
+                long did = MessageObject.getPeerId(message.peer_id);
+                if (did == 0) continue;
+                Integer existing = messageDates.get(did);
+                if (existing == null || message.date > existing) {
+                    messageDates.put(did, message.date);
+                }
+            }
+            int oldestNonPinnedDate = Integer.MAX_VALUE;
+            TLRPC.Dialog lastDialog = null;
+            long lastDialogId = 0;
+            int lastDialogDate = 0;
+            int realDialogsInPage = 0;
+            for (TLRPC.Dialog dialog : result.dialogs) {
+                if (!(dialog instanceof TLRPC.TL_dialog) || dialog.peer == null) {
+                    continue;
+                }
+                long did = DialogObject.getPeerDialogId(dialog.peer);
+                if (did == 0) continue;
+                realDialogsInPage++;
+                globalMediaServerDialogTopMessages.put(did, dialog.top_message);
+                globalMediaServerDialogPts.put(did, dialog.pts);
+                remainingCandidates.remove(did);
+                Integer msgDate = messageDates.get(did);
+                int date = msgDate != null ? msgDate : 0;
+                if (!dialog.pinned && date > 0) {
+                    oldestNonPinnedDate = Math.min(oldestNonPinnedDate, date);
+                }
+                lastDialog = dialog;
+                lastDialogId = did;
+                lastDialogDate = date;
+            }
+            boolean reachedTimeCutoff = cutoffServerTime > 0
+                    && oldestNonPinnedDate != Integer.MAX_VALUE
+                    && oldestNonPinnedDate < cutoffServerTime - GLOBAL_MEDIA_WATERMARK_SAFETY_MARGIN_SEC;
+            boolean reachedEnd = (result instanceof TLRPC.TL_messages_dialogs)
+                    || result.dialogs.isEmpty() || realDialogsInPage < 100;
+            int nextPageCount = pageCount + 1;
+            if (remainingCandidates.isEmpty() || reachedTimeCutoff || reachedEnd
+                    || nextPageCount >= GLOBAL_MEDIA_WATERMARK_MAX_PAGES || lastDialog == null || lastDialogDate <= 0) {
+                globalMediaWatermarkProbeRunning = false;
+                applyGlobalMediaWatermarkProbeResults(generation, candidates, reachedTimeCutoff, cutoffServerTime, probeServerTime);
+                return;
+            }
+            TLRPC.InputPeer nextOffsetPeer = controller.getInputPeer(lastDialogId);
+            if (nextOffsetPeer == null || nextOffsetPeer instanceof TLRPC.TL_inputPeerEmpty
+                    || (lastDialogDate == offsetDate && lastDialog.top_message == offsetId && lastDialogId == prevOffsetDialogId)) {
+                globalMediaWatermarkProbeRunning = false;
+                applyGlobalMediaWatermarkProbeResults(generation, candidates, false, cutoffServerTime, probeServerTime);
+                return;
+            }
+            probeGlobalMediaDialogWatermarksPage(generation, candidates, remainingCandidates,
+                    cutoffServerTime, probeServerTime, lastDialogDate, lastDialog.top_message,
+                    nextOffsetPeer, lastDialogId, nextPageCount);
+        }));
+        requestIdHolder[0] = requestId;
+        globalMediaRequestIds.add(requestId);
+    }
+
+    private void applyGlobalMediaWatermarkProbeResults(int generation,
+                                                       ArrayList<GlobalMediaDialogSearch> candidates,
+                                                       boolean reachedTimeCutoff,
+                                                       int cutoffServerTime,
+                                                       int probeServerTime) {
+        if (generation != requestIndex || generation != globalMediaSearchGeneration) {
+            return;
+        }
+        MessagesController controller = MessagesController.getInstance(globalMediaSearchAccount);
+        long now = System.currentTimeMillis();
+        ArrayList<Long> unchangedDialogIds = new ArrayList<>();
+        for (GlobalMediaDialogSearch dialogSearch : candidates) {
+            MessagesStorage.GlobalMediaSearchProgress progress = dialogSearch.progress;
+            if (!dialogSearch.refreshHead || !progress.initialized || progress.catchingUp
+                    || progress.headTopMessageId <= 0) {
+                continue;
+            }
+            boolean unchanged = false;
+            Integer serverTop = globalMediaServerDialogTopMessages.get(dialogSearch.dialogId);
+            if (serverTop != null) {
+                Integer serverPts = globalMediaServerDialogPts.get(dialogSearch.dialogId);
+                int pts = serverPts != null ? serverPts : 0;
+                unchanged = serverTop > 0 && serverTop == progress.headTopMessageId
+                        && (progress.headPts == 0 || pts == progress.headPts);
+            } else if (reachedTimeCutoff && cutoffServerTime > 0) {
+                TLRPC.Dialog localDialog = controller.dialogs_dict.get(dialogSearch.dialogId);
+                unchanged = localDialog != null && !localDialog.pinned
+                        && localDialog.top_message == progress.headTopMessageId
+                        && (progress.headPts == 0 || localDialog.pts == progress.headPts)
+                        && (localDialog.last_message_date == 0
+                        || localDialog.last_message_date < cutoffServerTime - GLOBAL_MEDIA_WATERMARK_SAFETY_MARGIN_SEC);
+            }
+            if (unchanged) {
+                dialogSearch.refreshHead = false;
+                progress.lastHeadSyncAt = now;
+                if (probeServerTime > 0) {
+                    progress.headSyncedServerTime = probeServerTime;
+                }
+                globalMediaHeadCompletedDialogs.add(dialogSearch.dialogId);
+                unchangedDialogIds.add(dialogSearch.dialogId);
+            }
+        }
+        if (!unchangedDialogIds.isEmpty()) {
+            MessagesStorage.getInstance(globalMediaSearchAccount)
+                    .touchGlobalMediaHeadSyncTime(unchangedDialogIds, now, probeServerTime);
+            updateGlobalMediaSyncLabel();
+        }
+        launchGlobalMediaHeadRefreshBatch(generation);
     }
 
     private void refreshGlobalMediaSnapshotFloors() {
@@ -1946,6 +2219,12 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         }
         globalMediaDialogSearches = null;
         globalMediaDialogBatch = null;
+        globalMediaPrioritizedBatch = null;
+        globalMediaRetryQueue.clear();
+        globalMediaBatchToken++;
+        globalMediaConcurrencyLimit = GLOBAL_MEDIA_MAX_CONCURRENT_REQUESTS;
+        globalMediaDispatchIntervalMs = GLOBAL_MEDIA_DISPATCH_INTERVAL_MS;
+        globalMediaRateLimitUntil = 0;
         globalMediaUnavailableDialogs.clear();
         globalMediaLastErrorCode = null;
         globalMediaUnavailableNoticeShown = false;
@@ -1993,11 +2272,17 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         globalMediaBatchCursor = 0;
         globalMediaBatchCompleted = 0;
         globalMediaRequestsInFlight = 0;
+        globalMediaHistoryPagesInFlight = 0;
         globalMediaWaitingForDialogs = false;
         globalMediaCacheBootstrapStarted = false;
         globalMediaCacheBootstrapFinished = false;
         globalMediaDiscoveryPending = false;
         globalMediaPreviewRequested = false;
+        globalMediaVideoPreviewRequested = false;
+        globalMediaWatermarkProbeRunning = false;
+        globalMediaWatermarkProbed = false;
+        globalMediaServerDialogTopMessages.clear();
+        globalMediaServerDialogPts.clear();
         globalMediaPreviewDialogIds.clear();
         globalMediaPendingLiveMessages.clear();
         globalMediaPendingLiveIds.clear();
@@ -2079,6 +2364,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                         }
                     }
                     if (globalMediaDialogSearches.isEmpty()) {
+                        appendGlobalMediaDialogs(messagesController);
+                        requestGlobalMediaPreview(generation);
+                        globalMediaDiscoveryPending = true;
                         globalMediaProgressLoaded = true;
                         requestGlobalMediaDatabasePage(generation, false, true);
                         continueGlobalMediaSearch(generation);
@@ -2096,7 +2384,7 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
             updateGlobalMediaSyncLabel();
             if (!globalMediaProgressLoading && globalMediaDialogBatch == null
                     && globalMediaRequestsInFlight == 0 && !globalMediaPageRequestInFlight
-                    && globalMediaPendingPage == null) {
+                    && globalMediaPendingPage == null && !globalMediaWatermarkProbeRunning) {
                 for (GlobalMediaDialogSearch dialogSearch : globalMediaDialogSearches) {
                     if (!dialogSearch.progressLoaded) {
                         loadGlobalMediaProgress(generation);
@@ -2114,7 +2402,7 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         updateGlobalMediaSyncLabel();
         appendGlobalMediaDialogs(messagesController);
         if (globalMediaPageRequestInFlight || globalMediaPendingPage != null || globalMediaProgressLoading
-                || globalMediaDialogBatch != null || globalMediaHeadRefreshRunning) {
+                || globalMediaDialogBatch != null || globalMediaHeadRefreshRunning || globalMediaWatermarkProbeRunning) {
             globalMediaDiscoveryPending = true;
             return;
         }
@@ -2200,7 +2488,8 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
             }
             for (GlobalMediaDialogSearch dialogSearch : globalMediaDialogSearches) {
                 if (!dialogSearch.progress.historyEndReached && globalMediaHistoryPagesRemaining > 0
-                        && dialogSearch.progress.headFloorDate == newestFloor) {
+                        && (targetDate > 0 ? dialogSearch.progress.headFloorDate >= targetDate
+                        : dialogSearch.progress.headFloorDate == newestFloor)) {
                     globalMediaDialogBatch.add(dialogSearch);
                 }
             }
@@ -2232,16 +2521,38 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
     }
 
     private void requestGlobalMediaPreview(int generation) {
-        if (globalMediaPreviewRequested || generation != requestIndex || generation != globalMediaSearchGeneration) {
+        requestGlobalMediaPreview(generation, hidePhotoOnlyMedia);
+    }
+
+    private void requestGlobalMediaPreview(int generation, boolean videoOnly) {
+        if (generation != requestIndex || generation != globalMediaSearchGeneration) {
             return;
         }
-        globalMediaPreviewRequested = true;
+        if (videoOnly) {
+            if (globalMediaVideoPreviewRequested) {
+                return;
+            }
+            globalMediaVideoPreviewRequested = true;
+            globalMediaPreviewRequested = true;
+        } else {
+            if (globalMediaPreviewRequested) {
+                return;
+            }
+            globalMediaPreviewRequested = true;
+        }
         TLRPC.TL_messages_searchGlobal request = new TLRPC.TL_messages_searchGlobal();
         request.q = "";
-        request.limit = 20;
-        request.filter = new TLRPC.TL_inputMessagesFilterPhotoVideo();
+        request.limit = GLOBAL_MEDIA_PREVIEW_LIMIT;
+        request.filter = videoOnly ? new TLRPC.TL_inputMessagesFilterVideo()
+                : new TLRPC.TL_inputMessagesFilterPhotoVideo();
         request.community = MessagesController.getInstance(globalMediaSearchAccount).getInputChannel(0);
         request.offset_peer = new TLRPC.TL_inputPeerEmpty();
+        if (currentSearchMinDate > 0) {
+            request.min_date = (int) (currentSearchMinDate / 1000);
+        }
+        if (currentSearchMaxDate > 0) {
+            request.max_date = (int) (currentSearchMaxDate / 1000);
+        }
         request.flags |= 1;
         request.folder_id = globalMediaSearchFolder;
         final int[] requestIdHolder = new int[]{-1};
@@ -2271,15 +2582,15 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                     ArrayList<Long> peers = new ArrayList<>(byDialog.keySet());
                     globalMediaPreviewDialogIds.addAll(peers);
                     storage.rememberGlobalMediaPreviewPeers(globalMediaSearchFolder, peers);
+                    ArrayList<TLRPC.Message> batchMessages = new ArrayList<>(result.messages.size());
                     for (Long dialogId : peers) {
                         ArrayList<TLRPC.Message> peerMessages = byDialog.get(dialogId);
                         controller.removeDeletedMessagesFromArray(dialogId, peerMessages);
-                        storage.putGlobalMediaSearchMessages(peerMessages, dialogId, null, stored -> {
-                            if (stored && generation == requestIndex && generation == globalMediaSearchGeneration) {
-                                storage.loadGlobalMediaStoredMessages(peerMessages,
-                                        page -> queueGlobalMediaStoredPage(generation, page));
-                            }
-                        });
+                        batchMessages.addAll(peerMessages);
+                    }
+                    if (!batchMessages.isEmpty()) {
+                        storage.putGlobalMediaPreviewBatch(batchMessages,
+                                page -> queueGlobalMediaStoredPage(generation, page));
                     }
                 }));
         requestIdHolder[0] = requestId;
@@ -2348,9 +2659,12 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                 globalMediaLiveMergeRunnable = null;
                 return;
             }
-            if (globalMediaScrollState != RecyclerView.SCROLL_STATE_IDLE || PhotoViewer.getInstance().isVisible()
-                    || globalMediaPendingPage != null || globalMediaPageRequestInFlight) {
+            if (globalMediaScrollState != RecyclerView.SCROLL_STATE_IDLE || PhotoViewer.getInstance().isVisible()) {
                 AndroidUtilities.runOnUIThread(globalMediaLiveMergeRunnable, GLOBAL_MEDIA_LIVE_MERGE_INTERVAL_MS);
+                return;
+            }
+            if (globalMediaPendingPage != null || globalMediaPageRequestInFlight) {
+                AndroidUtilities.runOnUIThread(globalMediaLiveMergeRunnable, 120);
                 return;
             }
             globalMediaLiveMergeRunnable = null;
@@ -2367,7 +2681,7 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                 // Dropped pending rows are durable, but may lie above the old DB
                 // seek cursor. Re-read this window rather than losing that interval.
                 MessagesStorage.getInstance(globalMediaSearchAccount).loadGlobalMediaPage(
-                        getGlobalMediaDialogIds(), MediaDataController.MEDIA_PHOTOVIDEO,
+                        getGlobalMediaReadableDialogIds(), MediaDataController.MEDIA_PHOTOVIDEO,
                         minDate, maxDate, GLOBAL_MEDIA_WINDOW_SIZE, 0, 0, 0, false, null,
                         page -> queueGlobalMediaStoredPage(generation, page, true));
             }
@@ -2417,9 +2731,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
             }
             updateGlobalMediaSyncLabel();
         };
-        // Bootstrap promptly; amortize subsequent whole-window filtering/layout work.
+        // Fill the first visible screen promptly; amortize steady-state background sync.
         AndroidUtilities.runOnUIThread(globalMediaLiveMergeRunnable,
-                rawMessages.isEmpty() ? 250 : GLOBAL_MEDIA_LIVE_MERGE_INTERVAL_MS);
+                (rawMessages.isEmpty() || messages.size() < columnsCount * 12) ? 250 : GLOBAL_MEDIA_LIVE_MERGE_INTERVAL_MS);
     }
 
     private int compareGlobalMediaLiveMessage(TLRPC.Message message, MessageObject other) {
@@ -2429,54 +2743,143 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         return dialog != 0 ? dialog : Integer.compare(other.getId(), message.id);
     }
 
+    private void prioritizeGlobalMediaBatch() {
+        if (globalMediaDialogBatch == null || globalMediaDialogBatch.size() <= 1) {
+            return;
+        }
+        GlobalMediaDialogSearch first = globalMediaDialogBatch.get(0);
+        boolean headBatch = !first.progress.initialized || first.progress.catchingUp;
+        MessagesController controller = MessagesController.getInstance(globalMediaSearchAccount);
+        if (headBatch) {
+            globalMediaDialogBatch.sort((left, right) -> {
+                if (hideManagedChats) {
+                    int managedCmp = Boolean.compare(
+                            isManagedDialogId(left.dialogId, globalMediaSearchAccount),
+                            isManagedDialogId(right.dialogId, globalMediaSearchAccount));
+                    if (managedCmp != 0) return managedCmp;
+                }
+                TLRPC.Dialog leftDialog = controller.dialogs_dict.get(left.dialogId);
+                TLRPC.Dialog rightDialog = controller.dialogs_dict.get(right.dialogId);
+                int leftDate = leftDialog != null ? leftDialog.last_message_date : 0;
+                int rightDate = rightDialog != null ? rightDialog.last_message_date : 0;
+                int dateCmp = Integer.compare(rightDate, leftDate);
+                if (dateCmp != 0) return dateCmp;
+                return Boolean.compare(right.progress.headBoundaryId > 0, left.progress.headBoundaryId > 0);
+            });
+        } else {
+            globalMediaDialogBatch.sort((left, right) -> {
+                int floorCmp = Integer.compare(right.progress.headFloorDate, left.progress.headFloorDate);
+                if (floorCmp != 0) return floorCmp;
+                if (hideManagedChats) {
+                    return Boolean.compare(
+                            isManagedDialogId(left.dialogId, globalMediaSearchAccount),
+                            isManagedDialogId(right.dialogId, globalMediaSearchAccount));
+                }
+                return 0;
+            });
+        }
+    }
+
     private void dispatchGlobalMediaDialogSearches(int generation) {
         if (generation != requestIndex || generation != globalMediaSearchGeneration || globalMediaDialogBatch == null
-                || globalMediaRequestsInFlight != 0 || globalMediaBatchCursor >= globalMediaDialogBatch.size()
                 || !isAttachedToWindow()) {
             return;
         }
-        long now = android.os.SystemClock.elapsedRealtime();
-        long delay = globalMediaLastRequestTime == 0 ? 0
-                : GLOBAL_MEDIA_REQUEST_INTERVAL_MS - (now - globalMediaLastRequestTime);
-        if (delay > 0) {
-            if (globalMediaDispatchRunnable == null) {
-                globalMediaDispatchRunnable = () -> {
-                    globalMediaDispatchRunnable = null;
-                    dispatchGlobalMediaDialogSearches(generation);
-                };
-                AndroidUtilities.runOnUIThread(globalMediaDispatchRunnable, delay);
+        if (globalMediaPrioritizedBatch != globalMediaDialogBatch) {
+            globalMediaPrioritizedBatch = globalMediaDialogBatch;
+            globalMediaBatchToken++;
+            globalMediaHistoryPagesInFlight = 0;
+            globalMediaRetryQueue.clear();
+            prioritizeGlobalMediaBatch();
+        }
+        while (globalMediaDialogBatch != null
+                && globalMediaRequestsInFlight < globalMediaConcurrencyLimit
+                && (!globalMediaRetryQueue.isEmpty() || globalMediaBatchCursor < globalMediaDialogBatch.size())) {
+            long now = android.os.SystemClock.elapsedRealtime();
+            long nextDispatchAt = Math.max(globalMediaRateLimitUntil,
+                    globalMediaLastRequestTime == 0 ? 0 : globalMediaLastRequestTime + globalMediaDispatchIntervalMs);
+            long delay = nextDispatchAt - now;
+            if (delay > 0) {
+                if (globalMediaDispatchRunnable == null) {
+                    globalMediaDispatchRunnable = () -> {
+                        globalMediaDispatchRunnable = null;
+                        dispatchGlobalMediaDialogSearches(generation);
+                    };
+                    AndroidUtilities.runOnUIThread(globalMediaDispatchRunnable, delay);
+                }
+                return;
             }
-            return;
-        }
 
-        GlobalMediaDialogSearch dialogSearch = globalMediaDialogBatch.get(globalMediaBatchCursor++);
-        if (dialogSearch.progress.initialized && !dialogSearch.progress.catchingUp
-                && globalMediaHistoryPagesRemaining <= 0) {
-            globalMediaDialogBatch = null;
-            onGlobalMediaSyncRoundFinished(generation, true);
-            return;
-        }
-        TLRPC.TL_messages_search request = new TLRPC.TL_messages_search();
-        request.peer = MessagesController.getInstance(globalMediaSearchAccount).getInputPeer(dialogSearch.dialogId);
-        if (request.peer == null || request.peer instanceof TLRPC.TL_inputPeerEmpty) {
-            request.peer = dialogSearch.peer;
-        }
-        request.q = "";
-        request.filter = new TLRPC.TL_inputMessagesFilterPhotoVideo();
-        request.limit = GLOBAL_MEDIA_PAGE_SIZE;
-        final MessagesStorage.GlobalMediaSearchProgress before = copyGlobalMediaProgress(dialogSearch.progress);
-        final boolean headScan = !before.initialized || before.catchingUp;
-        request.offset_id = headScan ? before.catchupOffsetId : before.historyOffsetId;
-        // Coverage is account/dialog-wide. Date filters apply only to DB reads.
+            final boolean fromRetry = !globalMediaRetryQueue.isEmpty();
+            final GlobalMediaDialogSearch dialogSearch = fromRetry
+                    ? globalMediaRetryQueue.peekFirst()
+                    : globalMediaDialogBatch.get(globalMediaBatchCursor);
+            final MessagesStorage.GlobalMediaSearchProgress before = copyGlobalMediaProgress(dialogSearch.progress);
+            final boolean headScan = !before.initialized || before.catchingUp;
+            if (!headScan) {
+                int targetDate = getGlobalMediaCoverageTargetDate();
+                if (before.historyEndReached || (targetDate > 0 && before.headFloorDate > 0 && before.headFloorDate < targetDate)) {
+                    if (fromRetry) {
+                        globalMediaRetryQueue.pollFirst();
+                    } else {
+                        globalMediaBatchCursor++;
+                    }
+                    globalMediaBatchCompleted++;
+                    showGlobalMediaSyncProgress();
+                    continue;
+                }
+                if (globalMediaHistoryPagesRemaining - globalMediaHistoryPagesInFlight <= 0) {
+                    if (globalMediaRequestsInFlight == 0) {
+                        globalMediaDialogBatch = null;
+                        updateGlobalMediaSyncLabel();
+                        updateGlobalMediaTotalCount();
+                        onGlobalMediaSyncRoundFinished(generation, true);
+                    }
+                    return;
+                }
+            }
+            if (fromRetry) {
+                globalMediaRetryQueue.pollFirst();
+            } else {
+                globalMediaBatchCursor++;
+            }
 
-        globalMediaLastRequestTime = now;
-        globalMediaRequestsInFlight = 1;
-        final int[] requestIdHolder = new int[]{-1};
-        int requestId = ConnectionsManager.getInstance(globalMediaSearchAccount).sendRequest(request, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
+            TLRPC.TL_messages_search request = new TLRPC.TL_messages_search();
+            request.peer = MessagesController.getInstance(globalMediaSearchAccount).getInputPeer(dialogSearch.dialogId);
+            if (request.peer == null || request.peer instanceof TLRPC.TL_inputPeerEmpty) {
+                request.peer = dialogSearch.peer;
+            }
+            request.q = "";
+            request.filter = new TLRPC.TL_inputMessagesFilterPhotoVideo();
+            request.limit = GLOBAL_MEDIA_PAGE_SIZE;
+            request.offset_id = headScan ? before.catchupOffsetId : before.historyOffsetId;
+            // Coverage is account/dialog-wide. Date filters apply only to DB reads.
+
+            if (headScan && request.offset_id == 0) {
+                Integer serverTop = globalMediaServerDialogTopMessages.get(dialogSearch.dialogId);
+                Integer serverPts = globalMediaServerDialogPts.get(dialogSearch.dialogId);
+                TLRPC.Dialog localDialog = MessagesController.getInstance(globalMediaSearchAccount).dialogs_dict.get(dialogSearch.dialogId);
+                int preTop = serverTop != null && serverTop > 0 ? serverTop
+                        : (localDialog != null ? localDialog.top_message : 0);
+                int prePts = serverTop != null && serverTop > 0 ? (serverPts != null ? serverPts : 0)
+                        : (localDialog != null ? localDialog.pts : 0);
+                dialogSearch.pendingWatermarkTopMessage = preTop;
+                dialogSearch.pendingWatermarkPts = prePts;
+                dialogSearch.pendingWatermarkServerTime = ConnectionsManager.getInstance(globalMediaSearchAccount).getCurrentTime();
+            }
+
+            final int batchToken = globalMediaBatchToken;
+            globalMediaLastRequestTime = now;
+            globalMediaRequestsInFlight++;
+            if (!headScan) {
+                globalMediaHistoryPagesInFlight++;
+            }
+            final int[] requestIdHolder = new int[]{-1};
+            int requestId = ConnectionsManager.getInstance(globalMediaSearchAccount).sendRequest(request, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
                 if (requestIdHolder[0] >= 0) {
                     globalMediaRequestIds.remove((Integer) requestIdHolder[0]);
                 }
-                if (generation != requestIndex || generation != globalMediaSearchGeneration) {
+                if (generation != requestIndex || generation != globalMediaSearchGeneration || batchToken != globalMediaBatchToken) {
                     return;
                 }
                 if (error == null && response instanceof TLRPC.messages_Messages) {
@@ -2490,6 +2893,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                     long pendingGroupId = 0;
                     for (TLRPC.Message message : result.messages) {
                         if (message.id <= 0 || message.date <= 0) {
+                            if (!headScan) {
+                                globalMediaHistoryPagesInFlight = Math.max(0, globalMediaHistoryPagesInFlight - 1);
+                            }
                             globalMediaLastErrorCode = "MEDIA_INVALID_MESSAGE";
                             finishGlobalMediaNetworkPage(generation, false);
                             return;
@@ -2507,6 +2913,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                         oldestDate = 0;
                     } else if (request.offset_id > 0 && oldestMessageId >= request.offset_id) {
                         // A repeated page cannot establish any additional coverage.
+                        if (!headScan) {
+                            globalMediaHistoryPagesInFlight = Math.max(0, globalMediaHistoryPagesInFlight - 1);
+                        }
                         globalMediaLastErrorCode = "MEDIA_CURSOR_NOT_ADVANCING";
                         finishGlobalMediaNetworkPage(generation, false);
                         return;
@@ -2527,6 +2936,16 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                             after.catchupOffsetId = 0;
                             after.catchupBoundaryId = 0;
                             after.pendingHeadBoundaryId = 0;
+                            if (dialogSearch.pendingWatermarkTopMessage > 0
+                                    && after.headBoundaryId <= dialogSearch.pendingWatermarkTopMessage) {
+                                after.headTopMessageId = dialogSearch.pendingWatermarkTopMessage;
+                                after.headPts = dialogSearch.pendingWatermarkPts;
+                                after.headSyncedServerTime = dialogSearch.pendingWatermarkServerTime;
+                            } else {
+                                after.headTopMessageId = 0;
+                                after.headPts = 0;
+                                after.headSyncedServerTime = 0;
+                            }
                             if (initialHeadScan) {
                                 after.historyOffsetId = oldestMessageId;
                                 after.headFloorDate = oldestDate;
@@ -2538,6 +2957,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                         } else {
                             after.catchingUp = true;
                             after.catchupOffsetId = oldestMessageId;
+                            after.headTopMessageId = 0;
+                            after.headPts = 0;
+                            after.headSyncedServerTime = 0;
                         }
                     } else {
                         if (oldestMessageId != 0) {
@@ -2559,8 +2981,11 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                     MessagesStorage storage = MessagesStorage.getInstance(globalMediaSearchAccount);
                     storage.putUsersAndChats(result.users, result.chats, true, true);
                     storage.putGlobalMediaSearchMessagesWithCount(result.messages, dialogSearch.dialogId, after, (stored, inserted) -> {
-                        if (generation != requestIndex || generation != globalMediaSearchGeneration) {
+                        if (generation != requestIndex || generation != globalMediaSearchGeneration || batchToken != globalMediaBatchToken) {
                             return;
+                        }
+                        if (!headScan) {
+                            globalMediaHistoryPagesInFlight = Math.max(0, globalMediaHistoryPagesInFlight - 1);
                         }
                         if (stored) {
                             if (inserted > 0) globalMediaCacheDirty = true;
@@ -2583,15 +3008,17 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                                 dialogSearch.historyPendingGroupKey = newPendingGroup;
                             }
                             dialogSearch.pendingGroupKey = after.catchingUp ? newPendingGroup : dialogSearch.historyPendingGroupKey;
-                            storage.loadGlobalMediaStoredMessages(result.messages,
-                                    page -> {
-                                        if (generation != requestIndex || generation != globalMediaSearchGeneration || page.failed) return;
-                                        // Exact requested rows only, not extra album context. A
-                                        // successful response is accounted once at this callback.
-                                        globalMediaStoredCount += page.messages.size();
-                                        queueGlobalMediaStoredPage(generation, page);
-                                        updateGlobalMediaSyncLabel();
-                                    });
+                            if (!result.messages.isEmpty()) {
+                                storage.loadGlobalMediaStoredMessages(result.messages,
+                                        page -> {
+                                            if (generation != requestIndex || generation != globalMediaSearchGeneration || page.failed) return;
+                                            // Exact requested rows only, not extra album context. A
+                                            // successful response is accounted once at this callback.
+                                            globalMediaStoredCount += page.messages.size();
+                                            queueGlobalMediaStoredPage(generation, page);
+                                            updateGlobalMediaSyncLabel();
+                                        });
+                            }
                         } else {
                             globalMediaLastErrorCode = "LOCAL_MEDIA_WRITE_FAILED";
                         }
@@ -2602,13 +3029,21 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                         try {
                             int waitSeconds = Integer.parseInt(error.text.substring(error.text.lastIndexOf('_') + 1));
                             long retryAt = android.os.SystemClock.elapsedRealtime() + Math.max(1, waitSeconds) * 1000L;
-                            globalMediaLastRequestTime = Math.max(globalMediaLastRequestTime, retryAt - GLOBAL_MEDIA_REQUEST_INTERVAL_MS);
-                            globalMediaRequestsInFlight = 0;
-                            globalMediaBatchCursor--;
+                            globalMediaRateLimitUntil = Math.max(globalMediaRateLimitUntil, retryAt);
+                            globalMediaConcurrencyLimit = Math.max(1, globalMediaConcurrencyLimit / 2);
+                            globalMediaDispatchIntervalMs = Math.min(250, Math.max(globalMediaDispatchIntervalMs * 2, 120));
+                            globalMediaRequestsInFlight = Math.max(0, globalMediaRequestsInFlight - 1);
+                            if (!headScan) {
+                                globalMediaHistoryPagesInFlight = Math.max(0, globalMediaHistoryPagesInFlight - 1);
+                            }
+                            globalMediaRetryQueue.addFirst(dialogSearch);
                             dispatchGlobalMediaDialogSearches(generation);
                             return;
                         } catch (NumberFormatException ignored) {
                         }
+                    }
+                    if (!headScan) {
+                        globalMediaHistoryPagesInFlight = Math.max(0, globalMediaHistoryPagesInFlight - 1);
                     }
                     if (error != null && isGlobalMediaPeerUnavailable(error.text)) {
                         skipUnavailableGlobalMediaDialog(generation, dialogSearch);
@@ -2622,12 +3057,22 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                     finishGlobalMediaNetworkPage(generation, false);
                 }
             }));
-        requestIdHolder[0] = requestId;
-        globalMediaRequestIds.add(requestId);
+            requestIdHolder[0] = requestId;
+            globalMediaRequestIds.add(requestId);
+        }
+        if (globalMediaDialogBatch != null && globalMediaRequestsInFlight == 0
+                && globalMediaRetryQueue.isEmpty()
+                && (globalMediaBatchCompleted >= globalMediaDialogBatch.size()
+                    || globalMediaBatchCursor >= globalMediaDialogBatch.size())) {
+            globalMediaDialogBatch = null;
+            updateGlobalMediaSyncLabel();
+            updateGlobalMediaTotalCount();
+            onGlobalMediaSyncRoundFinished(generation, true);
+        }
     }
 
     private void finishGlobalMediaNetworkPage(int generation, boolean success) {
-        globalMediaRequestsInFlight = 0;
+        globalMediaRequestsInFlight = Math.max(0, globalMediaRequestsInFlight - 1);
         if (!success) {
             globalMediaDialogBatch = null;
             onGlobalMediaSyncRoundFinished(generation, false);
@@ -2636,10 +3081,12 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         globalMediaBatchCompleted++;
         showGlobalMediaSyncProgress();
         if (globalMediaDialogBatch == null || globalMediaBatchCompleted >= globalMediaDialogBatch.size()) {
-            globalMediaDialogBatch = null;
-            updateGlobalMediaSyncLabel();
-            updateGlobalMediaTotalCount();
-            onGlobalMediaSyncRoundFinished(generation, true);
+            if (globalMediaRequestsInFlight == 0) {
+                globalMediaDialogBatch = null;
+                updateGlobalMediaSyncLabel();
+                updateGlobalMediaTotalCount();
+                onGlobalMediaSyncRoundFinished(generation, true);
+            }
         } else {
             dispatchGlobalMediaDialogSearches(generation);
         }
@@ -3983,7 +4430,7 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         scheduleGlobalMediaLiveMerge(globalMediaSearchGeneration);
         if (globalMediaWaitingForDialogs && globalMediaSearchGeneration == requestIndex) {
             continueGlobalMediaSearch(globalMediaSearchGeneration);
-        } else if (globalMediaDialogBatch != null && globalMediaRequestsInFlight == 0
+        } else if (globalMediaDialogBatch != null && globalMediaRequestsInFlight < globalMediaConcurrencyLimit
                 && globalMediaSearchGeneration == requestIndex) {
             dispatchGlobalMediaDialogSearches(globalMediaSearchGeneration);
         } else if (globalMediaSnapshotActive && globalMediaHeadRefreshPending && globalMediaSearchGeneration == requestIndex) {

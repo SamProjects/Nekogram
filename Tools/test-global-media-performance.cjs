@@ -11,7 +11,7 @@ function method(signature) {
 }
 const merge = method('private void scheduleGlobalMediaLiveMerge(');
 assert.ok(source.includes('GLOBAL_MEDIA_LIVE_MERGE_INTERVAL_MS = 1500'));
-assert.ok(merge.includes('rawMessages.isEmpty() ? 250 : GLOBAL_MEDIA_LIVE_MERGE_INTERVAL_MS'));
+assert.ok(merge.includes('(rawMessages.isEmpty() || messages.size() < columnsCount * 12) ? 250 : GLOBAL_MEDIA_LIVE_MERGE_INTERVAL_MS'));
 assert.ok(!merge.includes(', 150)'));
 assert.ok(merge.includes('|| !isAttachedToWindow()) return'));
 const loop = merge.slice(merge.indexOf('for (TLRPC.Message message : pending)'));

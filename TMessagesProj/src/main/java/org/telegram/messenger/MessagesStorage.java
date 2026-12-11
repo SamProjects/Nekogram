@@ -2254,6 +2254,7 @@ public class MessagesStorage extends BaseController {
                 // Coverage belongs to the cached messages, not to the account forever.
                 ensureGlobalMediaSearchTables();
                 database.executeFast("DELETE FROM global_media_search_state").stepThis().dispose();
+                database.executeFast("DELETE FROM global_media_dialog_watermark").stepThis().dispose();
 
 
                 cursor = database.queryFinalized("SELECT did FROM dialogs WHERE 1");
@@ -5455,6 +5456,7 @@ public class MessagesStorage extends BaseController {
                 database.executeFast("DELETE FROM bot_keyboard_topics WHERE uid IN " + ids).stepThis().dispose();
                 ensureGlobalMediaSearchTables();
                 database.executeFast("DELETE FROM global_media_search_state WHERE uid IN " + ids).stepThis().dispose();
+                database.executeFast("DELETE FROM global_media_dialog_watermark WHERE uid IN " + ids).stepThis().dispose();
                 database.executeFast("DELETE FROM media_v4 WHERE uid IN " + ids).stepThis().dispose();
                 database.executeFast("DELETE FROM messages_holes WHERE uid IN " + ids).stepThis().dispose();
                 database.executeFast("DELETE FROM media_holes_v2 WHERE uid IN " + ids).stepThis().dispose();
@@ -12285,6 +12287,10 @@ public class MessagesStorage extends BaseController {
         public int pendingHeadBoundaryId;
         // Reconstructed from the cached history boundary, not a second source of truth.
         public long pendingGroupId;
+        // Companion server-dialog watermark used to skip unchanged chats during head refresh.
+        public int headTopMessageId;
+        public int headPts;
+        public int headSyncedServerTime;
     }
 
     public static class GlobalMediaPage {
@@ -12357,6 +12363,7 @@ public class MessagesStorage extends BaseController {
         }
         database.executeFast("CREATE TABLE IF NOT EXISTS global_media_search_state(uid INTEGER PRIMARY KEY, version INTEGER, initialized INTEGER, history_offset_id INTEGER, head_boundary_id INTEGER, head_floor_date INTEGER, last_head_sync_at INTEGER, history_end_reached INTEGER, catching_up INTEGER, catchup_offset_id INTEGER, catchup_boundary_id INTEGER, pending_head_boundary_id INTEGER)").stepThis().dispose();
         database.executeFast("CREATE TABLE IF NOT EXISTS global_media_preview_peers(uid INTEGER, folder_id INTEGER, PRIMARY KEY(uid, folder_id))").stepThis().dispose();
+        database.executeFast("CREATE TABLE IF NOT EXISTS global_media_dialog_watermark(uid INTEGER PRIMARY KEY, top_message INTEGER, pts INTEGER, head_boundary_id INTEGER, synced_server_time INTEGER)").stepThis().dispose();
         database.executeFast("CREATE INDEX IF NOT EXISTS uid_group_mid_idx_messages_v2 ON messages_v2(uid, group_id, mid)").stepThis().dispose();
         database.executeFast("CREATE INDEX IF NOT EXISTS type_date_uid_mid_idx_media_v4 ON media_v4(type, date DESC, uid DESC, mid DESC)").stepThis().dispose();
         globalMediaSearchTablesChecked = true;
@@ -12365,6 +12372,7 @@ public class MessagesStorage extends BaseController {
     private void invalidateGlobalMediaSearchProgress(long dialogId) throws Exception {
         ensureGlobalMediaSearchTables();
         database.executeFast("DELETE FROM global_media_search_state WHERE uid = " + dialogId).stepThis().dispose();
+        database.executeFast("DELETE FROM global_media_dialog_watermark WHERE uid = " + dialogId).stepThis().dispose();
     }
 
     public void rememberGlobalMediaPreviewPeers(int folderId, ArrayList<Long> dialogIds) {
@@ -12450,6 +12458,23 @@ public class MessagesStorage extends BaseController {
                             }
                             result.put(dialogId, state);
                         }
+                        if (!result.isEmpty()) {
+                            SQLiteCursor watermarkCursor = database.queryFinalized("SELECT uid, top_message, pts, head_boundary_id, synced_server_time FROM global_media_dialog_watermark WHERE uid IN (" + ids + ")");
+                            try {
+                                while (watermarkCursor.next()) {
+                                    long dialogId = watermarkCursor.longValue(0);
+                                    GlobalMediaSearchProgress state = result.get(dialogId);
+                                    if (state != null && state.initialized && !state.catchingUp
+                                            && watermarkCursor.intValue(3) == state.headBoundaryId) {
+                                        state.headTopMessageId = watermarkCursor.intValue(1);
+                                        state.headPts = watermarkCursor.intValue(2);
+                                        state.headSyncedServerTime = watermarkCursor.intValue(4);
+                                    }
+                                }
+                            } finally {
+                                watermarkCursor.dispose();
+                            }
+                        }
                     }
                 }
             } catch (Exception e) {
@@ -12491,6 +12516,53 @@ public class MessagesStorage extends BaseController {
         });
     }
 
+    public void touchGlobalMediaHeadSyncTime(ArrayList<Long> dialogIds, long syncTimeMs, int serverTime) {
+        if (dialogIds == null || dialogIds.isEmpty()) {
+            return;
+        }
+        final ArrayList<Long> idsCopy = new ArrayList<>(dialogIds);
+        storageQueue.postRunnable(() -> {
+            boolean savepoint = false;
+            SQLitePreparedStatement stateStatement = null;
+            SQLitePreparedStatement watermarkStatement = null;
+            try {
+                ensureGlobalMediaSearchTables();
+                database.executeFast("SAVEPOINT global_media_touch").stepThis().dispose();
+                savepoint = true;
+                stateStatement = database.executeFast("UPDATE global_media_search_state SET last_head_sync_at = ? WHERE uid = ? AND initialized = 1 AND catching_up = 0");
+                watermarkStatement = database.executeFast("UPDATE global_media_dialog_watermark SET synced_server_time = ? WHERE uid = ?");
+                for (Long dialogId : idsCopy) {
+                    if (dialogId == null || dialogId == 0) continue;
+                    stateStatement.requery();
+                    stateStatement.bindLong(1, syncTimeMs);
+                    stateStatement.bindLong(2, dialogId);
+                    stateStatement.step();
+                    if (serverTime > 0) {
+                        watermarkStatement.requery();
+                        watermarkStatement.bindInteger(1, serverTime);
+                        watermarkStatement.bindLong(2, dialogId);
+                        watermarkStatement.step();
+                    }
+                }
+                database.executeFast("RELEASE global_media_touch").stepThis().dispose();
+                savepoint = false;
+            } catch (Exception e) {
+                if (savepoint) {
+                    try {
+                        database.executeFast("ROLLBACK TO global_media_touch").stepThis().dispose();
+                        database.executeFast("RELEASE global_media_touch").stepThis().dispose();
+                    } catch (Exception rollbackError) {
+                        FileLog.e(rollbackError);
+                    }
+                }
+                checkSQLException(e);
+            } finally {
+                if (stateStatement != null) stateStatement.dispose();
+                if (watermarkStatement != null) watermarkStatement.dispose();
+            }
+        });
+    }
+
     private void writeGlobalMediaSearchProgressInternal(long dialogId, GlobalMediaSearchProgress progress) throws Exception {
         SQLitePreparedStatement statement = database.executeFast("REPLACE INTO global_media_search_state(uid, version, initialized, history_offset_id, head_boundary_id, head_floor_date, last_head_sync_at, history_end_reached, catching_up, catchup_offset_id, catchup_boundary_id, pending_head_boundary_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
         try {
@@ -12509,6 +12581,21 @@ public class MessagesStorage extends BaseController {
             statement.step();
         } finally {
             statement.dispose();
+        }
+        if (progress.initialized && !progress.catchingUp && progress.headTopMessageId > 0) {
+            SQLitePreparedStatement watermarkStatement = database.executeFast("REPLACE INTO global_media_dialog_watermark(uid, top_message, pts, head_boundary_id, synced_server_time) VALUES(?, ?, ?, ?, ?)");
+            try {
+                watermarkStatement.bindLong(1, dialogId);
+                watermarkStatement.bindInteger(2, progress.headTopMessageId);
+                watermarkStatement.bindInteger(3, progress.headPts);
+                watermarkStatement.bindInteger(4, progress.headBoundaryId);
+                watermarkStatement.bindInteger(5, progress.headSyncedServerTime);
+                watermarkStatement.step();
+            } finally {
+                watermarkStatement.dispose();
+            }
+        } else {
+            database.executeFast("DELETE FROM global_media_dialog_watermark WHERE uid = " + dialogId).stepThis().dispose();
         }
     }
 
@@ -12550,52 +12637,59 @@ public class MessagesStorage extends BaseController {
                             cursor.dispose();
                         }
                     }
-                    for (TLRPC.Message message : messages) {
-                        message.dialog_id = dialogId;
-                        if (message.id <= 0 || !MediaDataController.canAddMessageToMedia(message)
-                                || MediaDataController.getMediaType(message) != MediaDataController.MEDIA_PHOTOVIDEO
-                                || MessageObject.isEphemeral(message)) {
-                            continue;
-                        }
-                        // A history cache fill is not an incoming-message event: leave dialogs,
-                        // unread counters, topics and existing local message parameters untouched.
-                        MessageObject.normalizeFlags(message);
-                        NativeByteBuffer data = new NativeByteBuffer(message.getObjectSize());
-                        SQLitePreparedStatement messageStatement = null;
-                        SQLitePreparedStatement mediaStatement = null;
-                        try {
-                            message.serializeToStream(data);
+                    SQLitePreparedStatement messageStatement = null;
+                    SQLitePreparedStatement mediaStatement = null;
+                    try {
+                        if (!expectedIds.isEmpty()) {
                             messageStatement = database.executeFast("INSERT OR IGNORE INTO messages_v2(mid, uid, read_state, send_state, date, data, out, ttl, media, imp, mention, forwards, thread_reply_id, is_channel, reply_to_message_id, group_id, reply_to_story_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-                            messageStatement.bindInteger(1, message.id);
-                            messageStatement.bindLong(2, dialogId);
-                            messageStatement.bindInteger(3, MessageObject.getUnreadFlags(message));
-                            messageStatement.bindInteger(4, message.send_state);
-                            messageStatement.bindInteger(5, message.date);
-                            messageStatement.bindByteBuffer(6, data);
-                            messageStatement.bindInteger(7, MessageObject.isOut(message) || message.from_scheduled ? 1 : 0);
-                            messageStatement.bindInteger(8, message.ttl);
-                            messageStatement.bindInteger(9, (message.flags & TLRPC.MESSAGE_FLAG_HAS_VIEWS) != 0 ? message.views : getMessageMediaType(message));
-                            messageStatement.bindInteger(10, message.stickerVerified == 0 ? 1 : message.stickerVerified == 2 ? 2 : 0);
-                            messageStatement.bindInteger(11, message.mentioned ? 1 : 0);
-                            messageStatement.bindInteger(12, message.forwards);
-                            messageStatement.bindInteger(13, message.reply_to == null ? 0 : message.reply_to.reply_to_top_id != 0 ? message.reply_to.reply_to_top_id : message.reply_to.reply_to_msg_id);
-                            messageStatement.bindLong(14, MessageObject.getChannelId(message));
-                            messageStatement.bindInteger(15, message.reply_to == null ? 0 : message.reply_to.reply_to_msg_id);
-                            messageStatement.bindLong(16, message.grouped_id);
-                            messageStatement.bindInteger(17, message.reply_to == null ? 0 : message.reply_to.story_id);
-                            messageStatement.step();
                             mediaStatement = database.executeFast("REPLACE INTO media_v4(mid, uid, date, type, data) VALUES(?, ?, ?, ?, ?)");
-                            mediaStatement.bindInteger(1, message.id);
-                            mediaStatement.bindLong(2, dialogId);
-                            mediaStatement.bindInteger(3, message.date);
-                            mediaStatement.bindInteger(4, MediaDataController.MEDIA_PHOTOVIDEO);
-                            mediaStatement.bindByteBuffer(5, data);
-                            mediaStatement.step();
-                        } finally {
-                            if (messageStatement != null) messageStatement.dispose();
-                            if (mediaStatement != null) mediaStatement.dispose();
-                            data.reuse();
                         }
+                        for (TLRPC.Message message : messages) {
+                            if (message == null || message.id <= 0 || !MediaDataController.canAddMessageToMedia(message)
+                                    || MediaDataController.getMediaType(message) != MediaDataController.MEDIA_PHOTOVIDEO
+                                    || MessageObject.isEphemeral(message)) {
+                                continue;
+                            }
+                            message.dialog_id = dialogId;
+                            // A history cache fill is not an incoming-message event: leave dialogs,
+                            // unread counters, topics and existing local message parameters untouched.
+                            MessageObject.normalizeFlags(message);
+                            NativeByteBuffer data = new NativeByteBuffer(message.getObjectSize());
+                            try {
+                                message.serializeToStream(data);
+                                messageStatement.requery();
+                                messageStatement.bindInteger(1, message.id);
+                                messageStatement.bindLong(2, dialogId);
+                                messageStatement.bindInteger(3, MessageObject.getUnreadFlags(message));
+                                messageStatement.bindInteger(4, message.send_state);
+                                messageStatement.bindInteger(5, message.date);
+                                messageStatement.bindByteBuffer(6, data);
+                                messageStatement.bindInteger(7, MessageObject.isOut(message) || message.from_scheduled ? 1 : 0);
+                                messageStatement.bindInteger(8, message.ttl);
+                                messageStatement.bindInteger(9, (message.flags & TLRPC.MESSAGE_FLAG_HAS_VIEWS) != 0 ? message.views : getMessageMediaType(message));
+                                messageStatement.bindInteger(10, message.stickerVerified == 0 ? 1 : message.stickerVerified == 2 ? 2 : 0);
+                                messageStatement.bindInteger(11, message.mentioned ? 1 : 0);
+                                messageStatement.bindInteger(12, message.forwards);
+                                messageStatement.bindInteger(13, message.reply_to == null ? 0 : message.reply_to.reply_to_top_id != 0 ? message.reply_to.reply_to_top_id : message.reply_to.reply_to_msg_id);
+                                messageStatement.bindLong(14, MessageObject.getChannelId(message));
+                                messageStatement.bindInteger(15, message.reply_to == null ? 0 : message.reply_to.reply_to_msg_id);
+                                messageStatement.bindLong(16, message.grouped_id);
+                                messageStatement.bindInteger(17, message.reply_to == null ? 0 : message.reply_to.story_id);
+                                messageStatement.step();
+                                mediaStatement.requery();
+                                mediaStatement.bindInteger(1, message.id);
+                                mediaStatement.bindLong(2, dialogId);
+                                mediaStatement.bindInteger(3, message.date);
+                                mediaStatement.bindInteger(4, MediaDataController.MEDIA_PHOTOVIDEO);
+                                mediaStatement.bindByteBuffer(5, data);
+                                mediaStatement.step();
+                            } finally {
+                                data.reuse();
+                            }
+                        }
+                    } finally {
+                        if (messageStatement != null) messageStatement.dispose();
+                        if (mediaStatement != null) mediaStatement.dispose();
                     }
 
                     HashSet<Integer> storedIds = new HashSet<>();
@@ -12641,6 +12735,94 @@ public class MessagesStorage extends BaseController {
             if (callback != null) {
                 AndroidUtilities.runOnUIThread(() -> callback.accept(storedFinal, insertedFinal));
             }
+        });
+    }
+
+    public void putGlobalMediaPreviewBatch(ArrayList<TLRPC.Message> messages, GlobalMediaPageCallback callback) {
+        storageQueue.postRunnable(() -> {
+            GlobalMediaPage page = new GlobalMediaPage();
+            boolean savepoint = false;
+            SQLitePreparedStatement messageStatement = null;
+            SQLitePreparedStatement mediaStatement = null;
+            try {
+                ensureGlobalMediaSearchTables();
+                if (messages != null && !messages.isEmpty()) {
+                    ArrayList<TLRPC.Message> storedCandidates = new ArrayList<>();
+                    database.executeFast("SAVEPOINT global_media_preview").stepThis().dispose();
+                    savepoint = true;
+                    messageStatement = database.executeFast("INSERT OR IGNORE INTO messages_v2(mid, uid, read_state, send_state, date, data, out, ttl, media, imp, mention, forwards, thread_reply_id, is_channel, reply_to_message_id, group_id, reply_to_story_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                    mediaStatement = database.executeFast("REPLACE INTO media_v4(mid, uid, date, type, data) VALUES(?, ?, ?, ?, ?)");
+                    for (TLRPC.Message message : messages) {
+                        if (message == null || message.dialog_id == 0 || message.id <= 0
+                                || !MediaDataController.canAddMessageToMedia(message)
+                                || MediaDataController.getMediaType(message) != MediaDataController.MEDIA_PHOTOVIDEO
+                                || MessageObject.isEphemeral(message)) {
+                            continue;
+                        }
+                        long dialogId = message.dialog_id;
+                        MessageObject.normalizeFlags(message);
+                        NativeByteBuffer data = new NativeByteBuffer(message.getObjectSize());
+                        try {
+                            message.serializeToStream(data);
+                            messageStatement.requery();
+                            messageStatement.bindInteger(1, message.id);
+                            messageStatement.bindLong(2, dialogId);
+                            messageStatement.bindInteger(3, MessageObject.getUnreadFlags(message));
+                            messageStatement.bindInteger(4, message.send_state);
+                            messageStatement.bindInteger(5, message.date);
+                            messageStatement.bindByteBuffer(6, data);
+                            messageStatement.bindInteger(7, MessageObject.isOut(message) || message.from_scheduled ? 1 : 0);
+                            messageStatement.bindInteger(8, message.ttl);
+                            messageStatement.bindInteger(9, (message.flags & TLRPC.MESSAGE_FLAG_HAS_VIEWS) != 0 ? message.views : getMessageMediaType(message));
+                            messageStatement.bindInteger(10, message.stickerVerified == 0 ? 1 : message.stickerVerified == 2 ? 2 : 0);
+                            messageStatement.bindInteger(11, message.mentioned ? 1 : 0);
+                            messageStatement.bindInteger(12, message.forwards);
+                            messageStatement.bindInteger(13, message.reply_to == null ? 0 : message.reply_to.reply_to_top_id != 0 ? message.reply_to.reply_to_top_id : message.reply_to.reply_to_msg_id);
+                            messageStatement.bindLong(14, MessageObject.getChannelId(message));
+                            messageStatement.bindInteger(15, message.reply_to == null ? 0 : message.reply_to.reply_to_msg_id);
+                            messageStatement.bindLong(16, message.grouped_id);
+                            messageStatement.bindInteger(17, message.reply_to == null ? 0 : message.reply_to.story_id);
+                            messageStatement.step();
+                            mediaStatement.requery();
+                            mediaStatement.bindInteger(1, message.id);
+                            mediaStatement.bindLong(2, dialogId);
+                            mediaStatement.bindInteger(3, message.date);
+                            mediaStatement.bindInteger(4, MediaDataController.MEDIA_PHOTOVIDEO);
+                            mediaStatement.bindByteBuffer(5, data);
+                            mediaStatement.step();
+                            storedCandidates.add(message);
+                        } finally {
+                            data.reuse();
+                        }
+                    }
+                    database.executeFast("RELEASE global_media_preview").stepThis().dispose();
+                    savepoint = false;
+                    if (!storedCandidates.isEmpty()) {
+                        loadGlobalMediaStoredMessagesInternal(storedCandidates, page);
+                    }
+                }
+            } catch (Exception e) {
+                if (savepoint) {
+                    try {
+                        database.executeFast("ROLLBACK TO global_media_preview").stepThis().dispose();
+                        database.executeFast("RELEASE global_media_preview").stepThis().dispose();
+                    } catch (Exception rollbackError) {
+                        FileLog.e(rollbackError);
+                    }
+                }
+                checkSQLException(e);
+                page.messages.clear();
+                page.groupMessages.clear();
+                page.failed = true;
+            } finally {
+                if (messageStatement != null) messageStatement.dispose();
+                if (mediaStatement != null) mediaStatement.dispose();
+            }
+            AndroidUtilities.runOnUIThread(() -> {
+                if (callback != null) {
+                    callback.onLoaded(page);
+                }
+            });
         });
     }
 
@@ -12781,59 +12963,7 @@ public class MessagesStorage extends BaseController {
             try {
                 ensureGlobalMediaSearchTables();
                 if (candidates != null && !candidates.isEmpty()) {
-                    StringBuilder keys = new StringBuilder();
-                    for (TLRPC.Message candidate : candidates) {
-                        if (candidate == null || candidate.dialog_id == 0 || candidate.id <= 0) continue;
-                        if (keys.length() > 0) keys.append(" OR ");
-                        keys.append("(m.uid = ").append(candidate.dialog_id).append(" AND m.mid = ")
-                                .append(candidate.id).append(')');
-                    }
-                    if (keys.length() > 0) {
-                        SQLiteCursor cursor = database.queryFinalized("SELECT m.data, m.mid, m.uid, m.date FROM media_v4 m WHERE m.type = "
-                                + MediaDataController.MEDIA_PHOTOVIDEO + " AND (" + keys + ") ORDER BY m.date DESC, m.uid DESC, m.mid DESC");
-                        try {
-                            while (cursor.next()) {
-                                TLRPC.Message message = deserializeGlobalMediaMessage(cursor.byteBufferValue(0),
-                                        cursor.intValue(1), cursor.longValue(2), cursor.intValue(3));
-                                if (message != null) page.messages.add(message);
-                            }
-                        } finally {
-                            cursor.dispose();
-                        }
-                        HashSet<String> groups = new HashSet<>();
-                        page.groupMessages.addAll(page.messages);
-                        for (TLRPC.Message message : page.messages) {
-                            if (message.grouped_id != 0) groups.add(message.dialog_id + ":" + message.grouped_id);
-                        }
-                        HashSet<String> seen = new HashSet<>();
-                        for (TLRPC.Message message : page.messages) seen.add(message.dialog_id + ":" + message.id);
-                        for (String group : groups) {
-                            int split = group.indexOf(':');
-                            long dialogId = Long.parseLong(group.substring(0, split));
-                            long groupId = Long.parseLong(group.substring(split + 1));
-                            SQLiteCursor groupCursor = database.queryFinalized("SELECT m.data, m.mid, m.date FROM messages_v2 g INNER JOIN media_v4 m ON m.uid = g.uid AND m.mid = g.mid AND m.type = "
-                                    + MediaDataController.MEDIA_PHOTOVIDEO + " WHERE g.uid = " + dialogId
-                                    + " AND g.group_id = " + groupId + " ORDER BY m.date DESC, m.mid DESC");
-                            try {
-                                while (groupCursor.next()) {
-                                    TLRPC.Message message = deserializeGlobalMediaMessage(groupCursor.byteBufferValue(0),
-                                            groupCursor.intValue(1), dialogId, groupCursor.intValue(2));
-                                    if (message != null && seen.add(message.dialog_id + ":" + message.id)) {
-                                        page.groupMessages.add(message);
-                                    }
-                                }
-                            } finally {
-                                groupCursor.dispose();
-                            }
-                        }
-                        ArrayList<Long> users = new ArrayList<>();
-                        ArrayList<Long> chats = new ArrayList<>();
-                        for (TLRPC.Message message : page.groupMessages) {
-                            addUsersAndChatsFromMessage(message, users, chats, null);
-                        }
-                        if (!users.isEmpty()) getUsersInternal(users, page.users);
-                        if (!chats.isEmpty()) getChatsInternal(TextUtils.join(",", chats), page.chats);
-                    }
+                    loadGlobalMediaStoredMessagesInternal(candidates, page);
                 }
             } catch (Exception e) {
                 checkSQLException(e);
@@ -12843,6 +12973,79 @@ public class MessagesStorage extends BaseController {
             }
             AndroidUtilities.runOnUIThread(() -> callback.onLoaded(page));
         });
+    }
+
+    private void loadGlobalMediaStoredMessagesInternal(ArrayList<TLRPC.Message> candidates, GlobalMediaPage page) throws Exception {
+        LinkedHashMap<Long, HashSet<Integer>> midsByDialog = new LinkedHashMap<>();
+        for (TLRPC.Message candidate : candidates) {
+            if (candidate == null || candidate.dialog_id == 0 || candidate.id <= 0) continue;
+            midsByDialog.computeIfAbsent(candidate.dialog_id, ignored -> new HashSet<>()).add(candidate.id);
+        }
+        if (midsByDialog.isEmpty()) {
+            return;
+        }
+        // Query per dialog without ORDER BY so SQLite performs indexed point lookups on
+        // uid_mid_type_date_idx_media_v4 instead of scanning all type=0 rows in media_v4.
+        for (Map.Entry<Long, HashSet<Integer>> entry : midsByDialog.entrySet()) {
+            long dialogId = entry.getKey();
+            StringBuilder mids = new StringBuilder();
+            for (Integer mid : entry.getValue()) {
+                if (mids.length() > 0) mids.append(',');
+                mids.append(mid);
+            }
+            SQLiteCursor cursor = database.queryFinalized("SELECT m.data, m.mid, m.uid, m.date FROM media_v4 m WHERE m.uid = "
+                    + dialogId + " AND m.mid IN (" + mids + ") AND m.type = " + MediaDataController.MEDIA_PHOTOVIDEO);
+            try {
+                while (cursor.next()) {
+                    TLRPC.Message message = deserializeGlobalMediaMessage(cursor.byteBufferValue(0),
+                            cursor.intValue(1), cursor.longValue(2), cursor.intValue(3));
+                    if (message != null) page.messages.add(message);
+                }
+            } finally {
+                cursor.dispose();
+            }
+        }
+        page.messages.sort((left, right) -> {
+            int dateComparison = Integer.compare(right.date, left.date);
+            if (dateComparison != 0) {
+                return dateComparison;
+            }
+            int dialogComparison = Long.compare(right.dialog_id, left.dialog_id);
+            return dialogComparison != 0 ? dialogComparison : Integer.compare(right.id, left.id);
+        });
+        HashSet<String> groups = new HashSet<>();
+        page.groupMessages.addAll(page.messages);
+        for (TLRPC.Message message : page.messages) {
+            if (message.grouped_id != 0) groups.add(message.dialog_id + ":" + message.grouped_id);
+        }
+        HashSet<String> seen = new HashSet<>();
+        for (TLRPC.Message message : page.messages) seen.add(message.dialog_id + ":" + message.id);
+        for (String group : groups) {
+            int split = group.indexOf(':');
+            long dialogId = Long.parseLong(group.substring(0, split));
+            long groupId = Long.parseLong(group.substring(split + 1));
+            SQLiteCursor groupCursor = database.queryFinalized("SELECT m.data, m.mid, m.date FROM messages_v2 g INNER JOIN media_v4 m ON m.uid = g.uid AND m.mid = g.mid AND m.type = "
+                    + MediaDataController.MEDIA_PHOTOVIDEO + " WHERE g.uid = " + dialogId
+                    + " AND g.group_id = " + groupId + " ORDER BY m.date DESC, m.mid DESC");
+            try {
+                while (groupCursor.next()) {
+                    TLRPC.Message message = deserializeGlobalMediaMessage(groupCursor.byteBufferValue(0),
+                            groupCursor.intValue(1), dialogId, groupCursor.intValue(2));
+                    if (message != null && seen.add(message.dialog_id + ":" + message.id)) {
+                        page.groupMessages.add(message);
+                    }
+                }
+            } finally {
+                groupCursor.dispose();
+            }
+        }
+        ArrayList<Long> users = new ArrayList<>();
+        ArrayList<Long> chats = new ArrayList<>();
+        for (TLRPC.Message message : page.groupMessages) {
+            addUsersAndChatsFromMessage(message, users, chats, null);
+        }
+        if (!users.isEmpty()) getUsersInternal(users, page.users);
+        if (!chats.isEmpty()) getChatsInternal(TextUtils.join(",", chats), page.chats);
     }
 
     private TLRPC.Message deserializeGlobalMediaMessage(NativeByteBuffer data, int messageId, long dialogId, int date) {
