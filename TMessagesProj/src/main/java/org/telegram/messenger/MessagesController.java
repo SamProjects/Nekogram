@@ -15291,6 +15291,7 @@ public class MessagesController extends BaseController implements NotificationCe
                                 getMessagesStorage().setLastQtsValue(res.state.qts);
                                 FileLog.d("received difference: isUpdating = false");
                                 getConnectionsManager().setIsUpdating(false);
+                                tw.nekomimi.nekogram.helpers.GlobalMediaSyncController.getInstance(currentAccount).schedulePrewarm();
                                 for (int a = 0; a < 3; a++) {
                                     processUpdatesQueue(a, 1);
                                 }
@@ -15303,6 +15304,7 @@ public class MessagesController extends BaseController implements NotificationCe
                                 getMessagesStorage().setLastSeqValue(res.seq);
                                 getMessagesStorage().setLastDateValue(res.date);
                                 getConnectionsManager().setIsUpdating(false);
+                                tw.nekomimi.nekogram.helpers.GlobalMediaSyncController.getInstance(currentAccount).schedulePrewarm();
                                 FileLog.d("received differenceEmpty: isUpdating = false");
                                 for (int a = 0; a < 3; a++) {
                                     processUpdatesQueue(a, 1);

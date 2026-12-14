@@ -2200,6 +2200,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
     }
 
     private void resetGlobalMediaDialogSearch() {
+        if (globalMediaSearchGeneration != -1) {
+            tw.nekomimi.nekogram.helpers.GlobalMediaSyncController.getInstance(globalMediaSearchAccount).setForegroundActive(false);
+        }
         if (globalMediaDispatchRunnable != null) {
             AndroidUtilities.cancelRunOnUIThread(globalMediaDispatchRunnable);
             globalMediaDispatchRunnable = null;
@@ -3457,6 +3460,7 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
                 restoreGlobalMediaHistoryBudget();
             }
             globalMediaSearchGeneration = requestId;
+            tw.nekomimi.nekogram.helpers.GlobalMediaSyncController.getInstance(currentAccount).setForegroundActive(true);
             lastMessagesSearchString = finalQuery;
             lastSearchFilterQueryString = currentSearchFilterQueryString;
             currentDataQuery = finalQuery;
@@ -4428,6 +4432,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
         notificationCenter.addObserver(this, NotificationCenter.dialogsNeedReload);
         scheduleGlobalMediaPageApply();
         scheduleGlobalMediaLiveMerge(globalMediaSearchGeneration);
+        if (globalMediaSearchGeneration != -1) {
+            tw.nekomimi.nekogram.helpers.GlobalMediaSyncController.getInstance(globalMediaSearchAccount).setForegroundActive(true);
+        }
         if (globalMediaWaitingForDialogs && globalMediaSearchGeneration == requestIndex) {
             continueGlobalMediaSearch(globalMediaSearchGeneration);
         } else if (globalMediaDialogBatch != null && globalMediaRequestsInFlight < globalMediaConcurrencyLimit
@@ -4445,6 +4452,9 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable, 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        if (globalMediaSearchGeneration != -1) {
+            tw.nekomimi.nekogram.helpers.GlobalMediaSyncController.getInstance(globalMediaSearchAccount).setForegroundActive(false);
+        }
         NotificationCenter notificationCenter = NotificationCenter.getInstance(lastAccount);
         notificationCenter.removeObserver(this, NotificationCenter.emojiLoaded);
         notificationCenter.removeObserver(this, NotificationCenter.dialogsNeedReload);

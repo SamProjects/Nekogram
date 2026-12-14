@@ -233,4 +233,18 @@ assert.ok(ui.includes('globalMediaRetryQueue.addFirst(dialogSearch)'));
 assert.ok(ui.includes('batchToken != globalMediaBatchToken'));
 assert.ok(ui.includes('globalMediaHistoryPagesRemaining - globalMediaHistoryPagesInFlight <= 0'));
 assert.ok(ui.includes('getGlobalMediaReadableDialogIds()'));
-console.log('PASS: concurrent pipelining, Phase 2 multi-dialog batching, no-deadlock startup, preview batching and flood-wait retry');
+
+// 7. Verify startup/update-sync background prewarm controller and foreground handoff.
+const prewarm = fs.readFileSync(path.join(__dirname, '../TMessagesProj/src/main/java/tw/nekomimi/nekogram/helpers/GlobalMediaSyncController.java'), 'utf8');
+const controller = fs.readFileSync(path.join(__dirname, '../TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java'), 'utf8');
+assert.ok(controller.includes('GlobalMediaSyncController.getInstance(currentAccount).schedulePrewarm()'),
+    'MessagesController must trigger prewarm after getDifference completes');
+assert.ok(ui.includes('GlobalMediaSyncController.getInstance(currentAccount).setForegroundActive(true)'),
+    'FilteredSearchView must cancel background prewarm when opening global media');
+assert.ok(ui.includes('GlobalMediaSyncController.getInstance(globalMediaSearchAccount).setForegroundActive(false)'),
+    'FilteredSearchView must release foreground lock on detach/reset');
+assert.ok(prewarm.includes('PREWARM_COOLDOWN_MS') && prewarm.includes('ApplicationLoader.mainInterfacePaused'),
+    'Prewarm must respect cooldown and pause in background');
+assert.ok(prewarm.includes('putGlobalMediaPreviewBatch') && prewarm.includes('touchGlobalMediaHeadSyncTime'),
+    'Prewarm must warm preview cache and skip unchanged dialogs via watermarks');
+console.log('PASS: concurrent pipelining, Phase 2 multi-dialog batching, no-deadlock startup, preview batching, flood-wait retry and startup prewarm');
